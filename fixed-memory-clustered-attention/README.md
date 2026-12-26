@@ -1,84 +1,100 @@
 # Fixed-memory clustered attention
 
-[Source](constant_attention.py) · [Tests](test_attention.py)
+[Implementation](constant_attention.py) · [Tests](test_attention.py)
 
-This experiment approximates one causal softmax attention head with a fixed memory budget. It asks whether storing the relationship between keys and values helps recover the effect of older tokens.
+This experiment approximates one causal softmax attention head. It keeps a fixed number of tokens and summarizes the rest in clusters. The work per query stays bounded as the history grows.
 
-## Reproduce the results
+On one synthetic stream, storing the covariance between values and keys cut mean output error from 0.02199 to 0.00010. On another, changing one query coordinate raised the error from nearly zero to 0.84.
 
-From this directory, run both commands with Python 3.10+ and assertions enabled.
+## Run the experiment
+
+Run these commands here with Python 3.10 or later and assertions enabled. They use only the standard library.
 
 ```sh
 python3 constant_attention.py
 python3 -m unittest -v
 ```
 
-The first command runs the regression checks and two synthetic experiments. The second checks the memory budget, exact cases, and a known failure. Neither command needs a model download or a GPU.
+The first command runs regression checks and prints both experiments. The tests also check that the cache stays within its budget over 100,000 entries.
 
-## What the cache keeps
+## What the cache stores
 
-1. **Exact tokens.** Keep the first `sinks` entries and the last `window` non-sink entries.
-2. **Outliers.** When an entry leaves the window, find its nearest fixed center by Euclidean distance. Reserve up to `exceptions` entries with the largest such distances. An outlier can still be irrelevant to the next query.
-3. **Cluster statistics.** Fold each remaining entry into exactly one cluster. Store its count, key and value means, key ranges, radius, per-coordinate key variance and selected columns of the value–key covariance.
+- The cache keeps the first `sinks` entries and the latest `window` entries after them.
+- Among older entries, it reserves up to `exceptions` slots for key and value pairs whose keys have the largest Euclidean distance to their nearest fixed center.
+- Each remaining entry joins the cluster at its nearest center. Each cluster tracks its count, radius, mean key and value, key ranges and variances by coordinate, and selected covariance columns.
 
-On each read, score the exact entries and combine them with one estimate per nonempty cluster. There is no scan of past tokens or fallback to the full cache.
+Each query scores the individual entries and one estimate per nonempty cluster. The cache never rereads the original stream.
 
-### Minimal example
+### Example
 
 ```python
 from constant_attention import FixedAttention
 
-head = FixedAttention(centers=[[-1.0, 0.0], [1.0, 0.0]],
-                      dv=1, window=1, exceptions=0, rank=2)
-for key, value in [([-1.0, 0.0], [0.2]), ([-0.9, 0.1], [0.4]), ([1.0, 0.0], [0.8])]:
-    head.push(key, value)
+head = FixedAttention(
+    centers=[[-1.0, 0.0], [1.0, 0.0]],
+    dv=1, window=1, exceptions=0, rank=2,
+)
+head.push([-1.0, 0.0], [0.2])
+head.push([-0.9, 0.1], [0.4])
+head.push([1.0, 0.0], [0.8])
 output, error_bound = head.read([1.0, 0.0])
 print(output, error_bound)
 ```
 
-Choose the centers before streaming. For a model with rotary embeddings, pass keys and queries after rotation at their original positions. Push the current key and value before reading to include the current token. The implementation scales the query internally.
+The first two keys share a cluster. The third stays in the window. The output is about 0.63362.
 
-## Why keep covariance?
+Choose the centers before the first update. If the model uses rotary position embeddings, rotate each key and query at its original position. `read` scales the query internally. Push the current key and value before calling `read` to include the current token.
 
-Write $x=q/\sqrt{d}$ and $z=x^T k$. Within a cluster, approximate $e^z$ by an affine function $L(z)=A+Bz$. For $n$ entries, let $g=A+B x^T\bar{k}$. The estimated softmax mass and conditional output are
+## How covariance changes the estimate
+
+Let $x=q/\sqrt d$ and $z=x^\top k$. Within a cluster of $n$ entries, the code approximates $e^z$ with a line $L(z)=A+Bz$. Let $g=A+B x^\top\bar k$. With all covariance columns, the cluster contributes the following unnormalized mass and conditional output.
 
 $$
 \widehat Z = n g, \qquad
 \widehat y = \bar v + \frac{B}{g} \operatorname{Cov}(v,k) x.
 $$
 
-The second term lets a query favor some values in a cluster. With `rank=0`, each cluster returns its mean value. With `rank=r`, the implementation retains the first $r$ key coordinates in the covariance. It does not learn a projection. The default keeps every coordinate.
+With `rank=0`, each cluster returns its mean value. With `rank=r`, the correction uses the first $r$ key coordinates. The default keeps all coordinates.
 
-The tangent at the mean score works well for narrow score ranges. With `adaptive=True`, the code also evaluates the chord across a conservative score interval and chooses the smaller error bound. A chord fits the exponential exactly at its two endpoints. Scores inside that interval can still produce a large error.
+The code uses the tangent at the mean score. With `adaptive=True`, the default, it also tests the chord across a conservative score interval. It picks the line with the smaller local error bound. The chord fits both endpoints exactly but can miss scores between them.
 
-## Measurements
+## Results
 
-With 4,096 synthetic entries, 64 queries and eight fixed centers, the tangent approximation produced the following Euclidean errors against dense attention.
+The first test compares the tangent approximation with dense attention on 4,096 entries and 64 queries. It uses eight centers, four initial entries, a window of 128 and 32 reserve slots. The generator deliberately ties values to the first four key coordinates, which favors this choice of columns.
 
-| Covariance columns | Mean error | Maximum error |
+| Covariance columns | Mean Euclidean error | Maximum Euclidean error |
 | ---: | ---: | ---: |
 | 0 | 0.02199330 | 0.04306195 |
 | 2 | 0.01381523 | 0.03395035 |
 | 4 | 0.00077218 | 0.00198202 |
 | 8 | 0.00010230 | 0.00033245 |
 
-The generator deliberately correlates values with the first four key coordinates. This favors the chosen projection.
+### When the cache misses the relevant key
 
-**Counterexample.** The second experiment puts 33 rare keys before 4,096 distractors. With no reserved outliers, the adaptive method matches dense attention to eight decimals on the two-score query. Changing the query to introduce a third score produces **0.14285714** against **0.98659751** for dense attention. The returned bound is 2.0, the maximum possible error for these scalar values.
+The second test places 33 rare keys before 4,096 distractors. The 32 keys farthest from the center all score zero on the first query. A reserve of 32 therefore misses the one rare key that matters.
+
+| Scores | Reserve | Method | Estimated output | Dense output |
+| --- | ---: | --- | ---: | ---: |
+| 0, 20 | 32 | Tangent | -0.98982851 | 0.99998298 |
+| 0, 20 | 33 | Tangent | 0.99998298 | 0.99998298 |
+| 0, 20 | 0 | Adaptive | 0.99998298 | 0.99998298 |
+| 0, 15, 20 | 0 | Adaptive | 0.14285714 | 0.98659751 |
+
+The last two rows use the same cache. Changing one query coordinate adds a third score. The error bound rises to 2.0, the largest possible error for these scalar values.
 
 ## Cost and limits
 
-For $S$ sinks, window $W$, reserve $E$, $C$ clusters, key width $d$, value width $d_v$ and $r$ retained columns, storage and the worst-case work of a push plus a read are both bounded by
+Let $S$, $W$ and $E$ denote the initial, window and reserve budgets. For $C$ centers, key width $d$, value width $d_v$ and $r$ covariance columns, storage and worst-case work per update and query share the same bound.
 
 $$
 O\big((S+W+E)(d+d_v)+C(d+d_v(1+r))\big).
 $$
 
-With these parameters fixed, the streaming path uses constant space and work in the length of the history. The dense comparison in the tests retains the entire stream. Python object overhead, numerical precision and hardware performance matter in practice.
+This cost stays constant in stream length for fixed budgets, dimensions and arithmetic precision. Only the dense reference needs the full history.
 
-The error bound concerns one head and one fixed input stream under real arithmetic. Floating-point rounding, error propagation across layers, generation quality and wall-clock latency require separate evaluation.
+`error_bound` bounds the Euclidean error for one head and one query on a fixed stream under real arithmetic. It excludes floating-point rounding and errors that accumulate across layers or generated tokens. These synthetic tests measure neither language-model quality nor wall-clock speed.
 
 ## Related work
 
-- [Transformer-VQ](https://arxiv.org/abs/2309.16354) uses a fixed codebook of quantized keys.
-- [MomentKV](https://arxiv.org/abs/2606.01563) uses moments of evicted entries, including value–key covariance.
+- [Transformer-VQ](https://arxiv.org/abs/2309.16354) groups quantized keys with a fixed codebook.
+- [MomentKV](https://arxiv.org/abs/2606.01563) estimates the contribution of evicted entries using statistics that include the covariance between values and keys.

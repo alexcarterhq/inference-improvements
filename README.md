@@ -1,15 +1,17 @@
 # Inference improvements
 
-Experiments in reducing the cost of language model inference. Each folder contains a runnable reference implementation and a comparison with a baseline.
+[Fixed-memory clustered attention](fixed-memory-clustered-attention/) approximates one attention head without reading the full history. It keeps recent tokens and a few outliers, then groups older keys and values into a fixed number of clusters.
 
-## [Fixed-memory clustered attention](fixed-memory-clustered-attention/)
+What gets lost when a cluster stores one mean value? In a synthetic test, tracking how values vary with keys cut the mean error against dense attention from 0.02199 to 0.00010. In a [second test](fixed-memory-clustered-attention/#when-the-cache-misses-the-relevant-key), changing one coordinate of the query raised the error from nearly zero to 0.84.
 
-How much of an attention head's history can we replace with running statistics? This experiment keeps recent tokens and a small set of outliers intact, then summarizes the rest in a fixed number of clusters. It compares the result against dense softmax attention and includes a case where the approximation fails.
+## Run both experiments
 
-Run from the repository root with Python 3.10 or later. The experiment uses only the standard library.
+Use Python 3.10 or later. The code uses only the standard library.
 
 ```sh
 python3 fixed-memory-clustered-attention/constant_attention.py
 ```
 
-The current results measure approximation error on synthetic vectors. GPU throughput and language model quality remain unmeasured.
+These tests measure the error in one head's output. We haven't measured generation speed or language model accuracy.
+
+[Contribute an experiment](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
